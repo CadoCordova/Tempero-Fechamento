@@ -37,6 +37,7 @@ CATEGORIAS_PADRAO = [
     "Rendimentos de Aplicações",
     "Fatura Cartão",
     "Transferência Interna / Sócios",
+    "Transferência entre contas (loja)",
     "Investimento na Loja (Imobilizado)",
     "A Classificar",
 ]
@@ -282,6 +283,13 @@ def _classificar_por_palavras(desc_norm: str, valor: float, conta: str | None) -
     """Regras por palavra-chave e padrão final (valor > 0 receita; valor < 0 a classificar)."""
     if "SANGRIA" in desc_norm:
         return "Sangria"
+
+    # Dinheiro da própria loja passando de uma conta para outra (ex.: PagBank → Itaú):
+    # não é venda nem despesa. O CNPJ da loja aparece como remetente no Itaú e o nome da loja como destino no PagBank.
+    if "37086120000163" in desc_norm.replace(".", "").replace("/", "").replace("-", "") or (
+        "TEMPERO DAS GURIAS" in desc_norm and "PIX" in desc_norm and valor < 0
+    ):
+        return "Transferência entre contas (loja)"
 
     if "RECEITA FEDERAL" in desc_norm or "RFB" in desc_norm:
         return "Impostos e Encargos"
