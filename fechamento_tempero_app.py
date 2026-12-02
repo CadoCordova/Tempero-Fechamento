@@ -192,6 +192,9 @@ def _eh_saldo_inicial(descricao) -> bool:
 
 
 df_dinheiro_periodo = st.session_state["df_caixa_mes"].copy()
+if "Valor" in df_dinheiro_periodo.columns:
+    # Garante coluna decimal: com int64 a grade trunca centavos ao digitar (384,40 → 384).
+    df_dinheiro_periodo["Valor"] = pd.to_numeric(df_dinheiro_periodo["Valor"], errors="coerce").astype("float64")
 if not df_dinheiro_periodo.empty and "Data" in df_dinheiro_periodo.columns:
     df_dinheiro_periodo["Data"] = pd.to_datetime(
         df_dinheiro_periodo["Data"], dayfirst=True, errors="coerce"

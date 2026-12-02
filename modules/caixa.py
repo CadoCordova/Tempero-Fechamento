@@ -53,6 +53,9 @@ def load_cash_from_gdrive(ano_mes_ref: str | None) -> pd.DataFrame:
                 df[col] = None
         if "Data" in df.columns:
             df["Data"] = pd.to_datetime(df["Data"], dayfirst=True, errors="coerce")
+        # O Excel guarda 32,00 como inteiro; se todos os valores forem "redondos" o pandas lê a
+        # coluna como int64 e a grade de edição passa a truncar centavos (384,40 virava 384).
+        df["Valor"] = pd.to_numeric(df["Valor"], errors="coerce").astype("float64")
         return df[_cols]
     except Exception as e:
         import streamlit as st
