@@ -208,7 +208,9 @@ def _parse_email_html(html: str, data_fechamento: date) -> list[dict]:
             ("total por forma" in contexto or is_pedidos)
             and "saldo" not in contexto
         )
-        is_contas = "contas pagas" in contexto
+        # Layout antigo: pagamentos e sangrias vêm em "Contas Pagas". Layout novo (desde
+        # 08/12/2026): "Contas Pagas" vem vazio e os itens ficam em "Sangrias".
+        is_contas = "contas pagas" in contexto or contexto.startswith("sangrias")
 
         if is_total_pagamento:
             valor_idx = next((i for i, h in enumerate(headers) if "valor" in h), len(headers) - 1)
@@ -272,7 +274,7 @@ def _parse_email_html(html: str, data_fechamento: date) -> list[dict]:
                 descricao = cols[desc_idx].get_text(strip=True)
                 if not descricao or "total" in descricao.lower():
                     continue
-                valor = parse_numero_br(cols[valor_idx].get_text(strip=True))
+                valor = abs(parse_numero_br(cols[valor_idx].get_text(strip=True)))
                 if valor > 0:
                     lancamentos.append({
                         "Data": data_fechamento,
@@ -296,7 +298,10 @@ def _extrair_info_caixa(html: str) -> dict:
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(html, "html.parser")
-    info = {"recebimento_off": 0.0, "saldo_dinheiro": None, "saldo_informado": None}
+    info = {
+        "recebimento_off": 0.0, "saldo_dinheiro": None, "saldo_informado": None,
+        "abertura": None, "pagamentos_dinheiro": None,
+    }
     for table in soup.find_all("table"):
         rows = table.find_all("tr")
         if len(rows) < 2:
@@ -320,6 +325,15 @@ def _extrair_info_caixa(html: str) -> dict:
                 r"(?:\(\+\)\s*)?recebimento off", forma
             ):
                 info["recebimento_off"] += parse_numero_br(cols[-1].get_text(strip=True))
+            elif "pedidos por meio de pagamento" in contexto and re.fullmatch(
+                r"\(\+\)\s*suprimento/troco", forma
+            ):
+                # Dinheiro com que o caixa abriu (Saldo inicial / Fundo de caixa).
+                info["abertura"] = parse_numero_br(cols[-1].get_text(strip=True))
+            elif "pedidos por meio de pagamento" in contexto and re.fullmatch(
+                r"\(-\)\s*pagamentos em dinheiro", forma
+            ):
+                info["pagamentos_dinheiro"] = abs(parse_numero_br(cols[-1].get_text(strip=True)))
     return info
 
 
@@ -330,6 +344,134 @@ def _extrair_info_caixa(html: str) -> dict:
 def buscar_fechamentos_gmail(ano_mes: str) -> list[dict]:
     """Compatibilidade: retorna apenas os lançamentos."""
     return buscar_fechamentos_gmail_com_info(ano_mes)[0]
+
+
+def _fmt_brl(v: float) -> str:
+    return f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _chave_movimento(html: str) -> str:
+    """Período + operador/terminal do relatório. Serve para ignorar o mesmo e-mail repetido."""
+    from bs4 import BeautifulSoup
+
+    texto = " ".join(BeautifulSoup(html, "html.parser").get_text(" ", strip=True).split())
+    m = re.search(r"\bDE\s+\d.*?(?=\s+Fechamento do movimento)", texto, re.IGNORECASE)
+    return m.group(0).strip().lower() if m else ""
+
+
+def _processar_emails(htmls: list[str], ano: int, mes: int) -> tuple[list[dict], dict, set]:
+    """
+    Transforma os e-mails de fechamento (um por terminal/turno; desde 08/12/2026 chegam
+    vários por dia) em lançamentos do caixa em dinheiro do mês ano/mes.
+
+    Retorna (lancamentos, {"avisos": [...], "ultimo_saldo": (date, valor) | None}, dias_com_fechamento).
+    """
+    todos: list[dict] = []
+    avisos: list[str] = []
+    dias_com_fechamento: set[date] = set()
+    vistos: set[str] = set()
+    # por dia: só entram os e-mails que têm linha "Dinheiro" (o terminal do caixa de dinheiro)
+    saldo_dia: dict[date, float] = {}
+    abertura_dia: dict[date, float] = {}
+
+    for html in htmls:
+        if not html:
+            continue
+
+        data_email, hora_fechamento = _parse_data_hora_pt(html)
+        if not data_email:
+            continue
+
+        # Fechamentos antes das 11h referem-se ao caixa do dia anterior
+        if hora_fechamento < 11:
+            data_fechamento = data_email - timedelta(days=1)
+        else:
+            data_fechamento = data_email
+
+        # Descarta emails cujo lançamento pertence a outro mês
+        if data_fechamento.year != ano or data_fechamento.month != mes:
+            continue
+
+        # O mesmo relatório (mesmo período e terminal) enviado duas vezes não pode somar duas vezes
+        chave = _chave_movimento(html)
+        if chave:
+            if chave in vistos:
+                continue
+            vistos.add(chave)
+
+        dias_com_fechamento.add(data_fechamento)
+        lancamentos = _parse_email_html(html, data_fechamento)
+        info = _extrair_info_caixa(html)
+
+        # Conferência dos pagamentos: o total "(-) Pagamentos em dinheiro" do e-mail tem que
+        # bater com os itens lidos (Contas Pagas / Sangrias). Se faltar, vira linha própria.
+        if info["pagamentos_dinheiro"] is not None:
+            lidos = round(sum(l["Valor"] for l in lancamentos if l["Tipo"] == "Saída"), 2)
+            falta = round(info["pagamentos_dinheiro"] - lidos, 2)
+            if falta > 0.005:
+                lancamentos.append({
+                    "Data": data_fechamento,
+                    "Descrição": "Pagamentos em dinheiro sem detalhe (Suitable)",
+                    "Tipo": "Saída",
+                    "Valor": falta,
+                })
+                avisos.append(
+                    f"{data_fechamento:%d/%m/%Y}: o e-mail informa R\\$ {_fmt_brl(info['pagamentos_dinheiro'])} "
+                    f"de pagamentos em dinheiro, mas só R\\$ {_fmt_brl(lidos)} vieram detalhados. "
+                    f"A diferença de R\\$ {_fmt_brl(falta)} foi lançada como \"Pagamentos em dinheiro sem detalhe\"."
+                )
+            elif falta < -0.005:
+                avisos.append(
+                    f"{data_fechamento:%d/%m/%Y}: os pagamentos em dinheiro lidos (R\\$ {_fmt_brl(lidos)}) "
+                    f"passam do total do e-mail (R\\$ {_fmt_brl(info['pagamentos_dinheiro'])}). Conferir."
+                )
+        todos.extend(lancamentos)
+
+        if info["recebimento_off"] > 0:
+            avisos.append(
+                f"{data_fechamento:%d/%m/%Y}: Recebimento OFF de R\\$ {_fmt_brl(info['recebimento_off'])} "
+                "não foi lançado como dinheiro (não entrou na gaveta). Conferir com Itaú/PagSeguro."
+            )
+        # Sobra/quebra de caixa: informado − esperado (o saldo informado vira o
+        # saldo inicial do dia seguinte no Suitable, então precisa entrar no app).
+        if info["saldo_dinheiro"] is not None and info["saldo_informado"] is not None:
+            ajuste = round(info["saldo_informado"] - info["saldo_dinheiro"], 2)
+            if abs(ajuste) >= 0.005:
+                todos.append({
+                    "Data": data_fechamento,
+                    "Descrição": (
+                        "Sobra de caixa (Suitable)" if ajuste > 0 else "Quebra de caixa (Suitable)"
+                    ),
+                    "Tipo": "Entrada" if ajuste > 0 else "Saída",
+                    "Valor": abs(ajuste),
+                })
+        _saldo_ref = info["saldo_informado"]
+        if _saldo_ref is None:
+            _saldo_ref = info["saldo_dinheiro"]
+        if _saldo_ref is not None:
+            saldo_dia[data_fechamento] = saldo_dia.get(data_fechamento, 0.0) + _saldo_ref
+            abertura_dia[data_fechamento] = abertura_dia.get(data_fechamento, 0.0) + (info["abertura"] or 0.0)
+
+    # Gaveta do último dia = soma do dinheiro de todos os terminais daquele dia
+    ultimo_saldo = None
+    if saldo_dia:
+        d_ult = max(saldo_dia)
+        ultimo_saldo = (d_ult, round(saldo_dia[d_ult], 2))
+
+    # O caixa tem que abrir com o que fechou no dia anterior. Se não abrir, algum dinheiro
+    # entrou/saiu fora do sistema (ou o sistema ajustou o saldo) e a conferência não vai bater.
+    dias = sorted(saldo_dia)
+    for ant, dia in zip(dias, dias[1:]):
+        dif = round(abertura_dia[dia] - saldo_dia[ant], 2)
+        if abs(dif) >= 0.005:
+            avisos.append(
+                f"{dia:%d/%m/%Y}: o caixa abriu com R\\$ {_fmt_brl(abertura_dia[dia])}, mas fechou "
+                f"{ant:%d/%m} com R\\$ {_fmt_brl(saldo_dia[ant])} (diferença de "
+                f"{'−' if dif < 0 else '+'}R\\$ {_fmt_brl(abs(dif))}). Esse valor não está nos lançamentos do app."
+            )
+
+    avisos.sort()
+    return todos, {"avisos": avisos, "ultimo_saldo": ultimo_saldo}, dias_com_fechamento
 
 
 def buscar_fechamentos_gmail_com_info(ano_mes: str) -> tuple[list[dict], dict]:
@@ -362,70 +504,24 @@ def buscar_fechamentos_gmail_com_info(ano_mes: str) -> tuple[list[dict], dict]:
         f"before:{prox_ano}/{prox_mes:02d}/02"
     )
 
-    results = (
-        service.users()
-        .messages()
-        .list(userId="me", q=query, maxResults=100)
-        .execute()
-    )
-    messages = results.get("messages", [])
+    messages: list[dict] = []
+    page_token = None
+    while True:
+        results = (
+            service.users()
+            .messages()
+            .list(userId="me", q=query, maxResults=100, pageToken=page_token)
+            .execute()
+        )
+        messages.extend(results.get("messages", []))
+        page_token = results.get("nextPageToken")
+        if not page_token:
+            break
 
-    todos: list[dict] = []
-    avisos: list[str] = []
-    ultimo_saldo = None
-    dias_com_fechamento: set[date] = set()
-    for msg_ref in messages:
-        html = _get_email_body(service, msg_ref["id"])
-        if not html:
-            continue
-
-        data_email, hora_fechamento = _parse_data_hora_pt(html)
-        if not data_email:
-            continue
-
-        # Fechamentos antes das 11h referem-se ao caixa do dia anterior
-        if hora_fechamento < 11:
-            data_fechamento = data_email - timedelta(days=1)
-        else:
-            data_fechamento = data_email
-
-        # Descarta emails cujo lançamento pertence a outro mês
-        if data_fechamento.year != ano or data_fechamento.month != mes:
-            continue
-
-        dias_com_fechamento.add(data_fechamento)
-        lancamentos = _parse_email_html(html, data_fechamento)
-        todos.extend(lancamentos)
-
-        info = _extrair_info_caixa(html)
-        if info["recebimento_off"] > 0:
-            _off = f"{info['recebimento_off']:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-            avisos.append(
-                f"{data_fechamento:%d/%m/%Y}: Recebimento OFF de R\\$ {_off} "
-                "não foi lançado como dinheiro (não entrou na gaveta). Conferir com Itaú/PagSeguro."
-            )
-        # Sobra/quebra de caixa: informado − esperado (o saldo informado vira o
-        # saldo inicial do dia seguinte no Suitable, então precisa entrar no app).
-        if info["saldo_dinheiro"] is not None and info["saldo_informado"] is not None:
-            ajuste = round(info["saldo_informado"] - info["saldo_dinheiro"], 2)
-            if abs(ajuste) >= 0.005:
-                todos.append({
-                    "Data": data_fechamento,
-                    "Descrição": (
-                        "Sobra de caixa (Suitable)" if ajuste > 0 else "Quebra de caixa (Suitable)"
-                    ),
-                    "Tipo": "Entrada" if ajuste > 0 else "Saída",
-                    "Valor": abs(ajuste),
-                })
-        _saldo_ref = info["saldo_informado"]
-        if _saldo_ref is None:
-            _saldo_ref = info["saldo_dinheiro"]
-        if _saldo_ref is not None and (
-            ultimo_saldo is None or data_fechamento >= ultimo_saldo[0]
-        ):
-            ultimo_saldo = (data_fechamento, _saldo_ref)
-
-    avisos.sort()
+    htmls = [_get_email_body(service, ref["id"]) for ref in messages]
+    todos, info_conf, dias_com_fechamento = _processar_emails(htmls, ano, mes)
+    avisos = info_conf["avisos"]
+    ultimo_saldo = info_conf["ultimo_saldo"]
 
     # Cobertura: dias úteis (seg–sex) do mês sem email de fechamento. Um remetente/layout
     # novo ou um fechamento esquecido aparece aqui, em vez de passar em silêncio.
